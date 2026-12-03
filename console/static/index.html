@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Robot console</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Ccircle cx='6' cy='16' r='5' fill='%231d7b45'/%3E%3Ccircle cx='26' cy='16' r='5' fill='%231d7b45'/%3E%3Crect x='10' y='14' width='12' height='4' fill='%231f4fb8'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="app">
+  <header class="top">
+    <h1>Robot console</h1>
+    <div class="net" id="net">
+      <div class="layouts" id="layouts" role="radiogroup" aria-label="Network"></div>
+      <button type="button" class="link-btn" id="addr-toggle" aria-expanded="false">Addresses</button>
+    </div>
+    <button type="button" class="stop-all" id="stop-all" hidden>Stop everything</button>
+  </header>
+
+  <form class="addr-form" id="addr-form" hidden autocomplete="off">
+    <label>Drone <input id="net-drone" spellcheck="false"></label>
+    <label>Dog <input id="net-pi" spellcheck="false"></label>
+    <button type="submit">Save addresses</button>
+    <span class="addr-msg" id="addr-msg"></span>
+  </form>
+
+  <p class="banner" id="banner" hidden></p>
+
+  <section class="reach" aria-label="Connections">
+    <article class="node" id="node-dog">
+      <h2>Dog</h2>
+      <p class="state"></p>
+      <p class="reading"></p>
+    </article>
+    <div class="wire" id="wire-dog" aria-hidden="true"><span class="line"></span><span class="label"></span></div>
+    <article class="node laptop">
+      <h2>Laptop</h2>
+      <button type="button" class="quiet" id="check-now">Check robots</button>
+      <p class="reading" id="checked-at"></p>
+    </article>
+    <div class="wire" id="wire-drone" aria-hidden="true"><span class="line"></span><span class="label"></span></div>
+    <article class="node" id="node-drone">
+      <h2>Drone</h2>
+      <p class="state"></p>
+      <p class="reading"></p>
+    </article>
+  </section>
+
+  <div class="fix" id="fix" hidden>
+    <p id="fix-text"></p>
+    <button type="button" class="link-btn" id="fix-more" aria-expanded="false">Details</button>
+    <ul id="fix-list" hidden></ul>
+  </div>
+
+  <main class="work">
+    <nav class="scripts" id="scripts" aria-label="Things to run"></nav>
+
+    <section class="panel">
+      <div class="tabs" role="tablist">
+        <button type="button" role="tab" data-tab="output" aria-selected="true">Output</button>
+        <button type="button" role="tab" data-tab="cameras" aria-selected="false">Cameras</button>
+        <button type="button" role="tab" data-tab="logs" aria-selected="false">Logs</button>
+      </div>
+
+      <div class="tab-body" id="tab-output">
+        <div class="runs" id="runs"></div>
+        <p class="empty" id="no-run">Choose something on the left to run it.</p>
+        <div class="run" id="run-view" hidden>
+          <div class="run-head">
+            <h3 id="run-title"></h3>
+            <span class="run-state" id="run-state"></span>
+            <a id="run-link" target="_blank" rel="noopener" hidden>Open its page</a>
+            <button type="button" class="stop" id="run-stop">Stop</button>
+          </div>
+          <pre class="terminal" id="terminal" tabindex="0"></pre>
+          <form class="reply" id="reply-form" autocomplete="off" hidden>
+            <input id="reply" placeholder="Type an answer, then press Enter" spellcheck="false">
+            <button type="submit" class="quiet">Send</button>
+          </form>
+        </div>
+      </div>
+
+      <div class="tab-body" id="tab-cameras" hidden>
+        <div class="cameras" id="cameras"></div>
+      </div>
+
+      <div class="tab-body" id="tab-logs" hidden>
+        <div class="logs">
+          <ul class="log-list" id="log-list"></ul>
+          <pre class="terminal" id="log-view" tabindex="0"></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<template id="script-tpl">
+  <div class="script">
+    <button type="button" class="script-row" aria-expanded="false">
+      <span class="script-title"></span>
+      <span class="moves-dot" hidden></span>
+    </button>
+    <form class="script-form" hidden novalidate>
+      <p class="desc"></p>
+      <div class="fields"></div>
+      <div class="form-actions">
+        <button type="submit" class="go">Run</button>
+      </div>
+      <p class="form-error" role="alert" hidden></p>
+    </form>
+  </div>
+</template>
+
+<script src="app.js"></script>
+</body>
+</html>

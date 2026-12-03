@@ -1,0 +1,34 @@
+#!/bin/bash
+# Start the robot console: a local web page to check and drive the dog and the drone.
+#
+#   ./robot-console                 # opens http://127.0.0.1:8777/
+#   ./robot-console --port 9000 --interval 30 --no-browser
+#
+# On macOS the scripts it starts reach the robots only if the terminal that launched it
+# has the Local Network permission. Apple Terminal does; Ghostty here doesn't, and the
+# packets are dropped silently. So from any other terminal this reopens itself in Apple
+# Terminal (pass --here to skip that). Python 3.9+, standard library only; set
+# CONSOLE_PYTHON to pick the interpreter.
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+PY="${CONSOLE_PYTHON:-python3}"
+
+here=0
+args=()
+for a in "$@"; do
+    if [[ "$a" == "--here" ]]; then here=1; else args+=("$a"); fi
+done
+
+if [[ "$(uname)" == Darwin && "${TERM_PROGRAM:-}" != "Apple_Terminal" && $here == 0 ]]; then
+    run="${TMPDIR:-/tmp}/robot-console-$$.command"
+    printf '#!/bin/bash\ncd %q && exec %q -m console%s\n' "$ROOT" "$PY" \
+        "$(for a in ${args[@]+"${args[@]}"}; do printf ' %q' "$a"; done)" > "$run"
+    chmod +x "$run"
+    open -a Terminal "$run"
+    echo "Started the robot console in Apple Terminal (it needs the Local Network permission)."
+    echo "Stop it with Ctrl+C in that window."
+    exit 0
+fi
+
+cd "$ROOT"
+exec "$PY" -m console ${args[@]+"${args[@]}"}
