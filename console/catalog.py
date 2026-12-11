@@ -15,7 +15,8 @@ Manifest (all keys optional except ``scripts[].id`` / ``title`` and ``run`` or `
       "network": {"module": "pkg/network.py"},      # robot addresses (one repo)
       "status": {"run": [...], "network_args": [...], "uses": [...],
                  "skip": {"dog": "--no-dog"}},      # JSON status probe (see status.py)
-      "remote": {"dog": {"user": "pi", "root": "~/checkout"}},
+      "remote": {"dog": {"user": "pi", "root": "~/checkout",
+                         "host_key_alias": "xgo-dog"}},   # SSH trust by name, not IP
       "scripts": [{
         "id": "comm-check", "title": "...", "group": "Checks", "description": "...",
         "run": ["scripts/comm_check.py"],           # local: argv after the interpreter
@@ -271,8 +272,34 @@ def load_repo(root: Path, name: str) -> Optional[Repo]:
         repo.cameras.append(Camera(repo=repo, robot=cam["robot"],
                                    title=cam.get("title", f"{cam['robot'].title()} camera"),
                                    url=cam["url"], start=cam.get("start", ""),
-                                   layout=cam.get("layout", ""), note=cam.get("note", "")))
+                                   layout=cam.get("layout", ""), note=cam.get("note", ""),
+                                   readings=_readings(cam.get("readings"), where)))
     return repo
+
+
+READING_KEYS = {"label", "path", "unit", "keys", "list", "scale", "digits", "low", "high", "more"}
+
+
+def _readings(raw, where: str) -> Optional[dict]:
+    """A camera's live readings: a JSON URL (template) and which fields to show.
+
+    Each field: ``label``, ``path`` (dots into the JSON), optional ``unit``, ``scale``,
+    ``digits``, ``low``/``high`` (shown as a warning past them), ``keys`` (one value per
+    key of an object, e.g. x/y/z), ``list`` ([name key, value key] of a list of objects)
+    and ``more`` (only under "More").
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or not raw.get("url") or not isinstance(raw.get("fields"), list):
+        raise ManifestError(f"{where}: camera readings need a url and a list of fields")
+    for f in raw["fields"]:
+        if not isinstance(f, dict) or not f.get("label") or not f.get("path"):
+            raise ManifestError(f"{where}: every reading needs a label and a path")
+        unknown = set(f) - READING_KEYS
+        if unknown:
+            raise ManifestError(f"{where}: reading {f['label']!r} has unknown keys "
+                                f"{sorted(unknown)}")
+    return {"url": raw["url"], "fields": raw["fields"]}
 
 
 @dataclass
@@ -285,6 +312,7 @@ class Camera:
     start: str = ""          # script id in the same repo
     layout: str = ""         # network layout the camera needs ('' = any)
     note: str = ""
+    readings: Optional[dict] = None   # {"url": template, "fields": [...]}: live sensor values
 
     @property
     def start_script(self) -> Optional[Script]:
@@ -298,11 +326,18 @@ class Camera:
         places = dict(net.template_values() if net else {}, **values)
         layout_ok = not self.layout or (net is not None and net.layout == self.layout)
         return {"robot": self.robot, "title": self.title, "url": fill(self.url, places),
+                # what the page loads: relayed by the console (see server.Handler._camera)
+                "stream": f"/api/cameras/{self.robot}/stream",
                 "start": script.key if script else None,
                 "start_title": script.title if script else "",
                 "start_moves": list(script.moves) if script else [],
                 "running_job": running_job.id if running_job is not None else None,
-                "layout": self.layout, "layout_ok": layout_ok, "note": self.note}
+                "layout": self.layout, "layout_ok": layout_ok, "note": self.note,
+                # sensor values (relayed like the picture), and how to show them
+                "readings": None if not self.readings else {
+                    "url": fill(self.readings["url"], places),
+                    "api": f"/api/cameras/{self.robot}/readings",
+                    "fields": self.readings["fields"]}}
 
 
 @dataclass
@@ -380,7 +415,11 @@ def build_command(script: Script, raw_values: dict, net, extra: tuple = ()) -> C
         remote_cmd = fill(script.command, dict(places, **settings))
         if arg_argv:
             remote_cmd += " " + shlex.join(arg_argv)
-        argv = ["ssh", *SSH_OPTIONS, *(["-tt"] if script.tty else []),
+        # A fixed name for the robot's SSH host key, so trust survives the router handing
+        # out a new address (the key is the same machine whatever its IP).
+        alias = (["-o", f"HostKeyAlias={settings['host_key_alias']}"]
+                 if settings.get("host_key_alias") else [])
+        argv = ["ssh", *SSH_OPTIONS, *alias, *(["-tt"] if script.tty else []),
                 f"{settings.get('user', 'pi')}@{host}", remote_cmd]
     else:
         argv = [str(script.repo.python) if script.repo.python else "python3", *script.run,

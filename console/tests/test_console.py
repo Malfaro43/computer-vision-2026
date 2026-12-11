@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -14,8 +15,10 @@ import textwrap
 import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from console.camera import boundary_of, mjpeg_frames, part
 from console.catalog import Catalog, ManifestError, RequestError, build_command, load_repo
 from console.jobs import Busy, JobManager, RobotLocks
 from console.netconfig import NetworkConfig
@@ -61,10 +64,13 @@ def manifest(python: str) -> dict:
         "network": {"module": str(REAL_NETWORK)},
         "status": {"run": ["probe.py"], "network_args": ["net", "drone", "pi"],
                    "uses": ["dog", "drone"], "skip": {"dog": "--no-dog", "drone": "--no-drone"}},
-        "remote": {"dog": {"user": "pi", "root": "~/checkout"}},
+        "remote": {"dog": {"user": "pi", "root": "~/checkout", "host_key_alias": "xgo-dog"}},
         "cameras": [{"robot": "drone", "url": "http://127.0.0.1:{port}/stream", "start": "fly",
                      "layout": "direct"},
-                    {"robot": "dog", "url": "{pi_url}/stream"}],
+                    {"robot": "dog", "url": "{pi_url}/stream",
+                     "readings": {"url": "{pi_url}/stats", "fields": [
+                         {"label": "Battery", "path": "battery_percent", "unit": "%", "low": 20},
+                         {"label": "Tilt", "path": "imu.rotation", "keys": ["roll", "pitch"]}]}}],
         "scripts": [
             {"id": "echo", "title": "Echo", "group": "Checks", "run": ["echo.py"],
              "network_args": ["net", "drone"], "uses": ["drone"],
@@ -152,9 +158,9 @@ class CatalogTest(unittest.TestCase):
     def test_remote_command_uses_the_layout_host_and_quotes_args(self):
         cmd = build_command(self.scripts["fake/health"], {"name": "a b; rm -rf /"},
                             self.u.net.selection)
-        self.assertEqual(cmd.argv[:6], ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
-                                        "pi@192.168.8.228"])
-        self.assertEqual(cmd.argv[6], "cd ~/checkout && echo hi; echo '{not a placeholder}' "
+        self.assertEqual(cmd.argv[:8], ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8",
+                                        "-o", "HostKeyAlias=xgo-dog", "pi@192.168.8.228"])
+        self.assertEqual(cmd.argv[8], "cd ~/checkout && echo hi; echo '{not a placeholder}' "
                                       "--name 'a b; rm -rf /'")
 
     def test_link_is_filled_from_values(self):
@@ -254,6 +260,53 @@ class JobsTest(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             self.jobs.read_log("../state.json")
 
+    def test_shutdown_waits_for_cleanup_after_ctrl_c(self):
+        job = self.jobs.start(build_command(self.scripts["fake/fly"], {}, self.u.net.selection))
+        self.assertTrue(wait_for(lambda: "flying" in self.text(job)))
+        self.jobs.stop_all()
+        self.assertEqual(self.jobs.wait_all(10, say=lambda *_: None), [])
+        self.assertIn("landing now", self.text(job))       # its last print still got through
+        self.assertEqual(job.returncode, 130)
+
+    def test_closing_the_window_shuts_down_like_ctrl_c(self):
+        # SIGHUP (Terminal window closed) used to end the console at once, so the
+        # Ctrl+C to running scripts never happened and a drone camera was left behind.
+        import signal
+        import socket
+        import subprocess
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "console", "--root", str(self.u.root), "--port", str(port),
+             "--no-browser", "--no-auto"],
+            cwd=str(Path(__file__).resolve().parents[2]), stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, env=dict(os.environ, PYTHONUNBUFFERED="1"))
+        try:
+            ready = threading.Event()
+            lines: list = []
+
+            def read():
+                for line in proc.stdout:
+                    lines.append(line)
+                    if line.startswith("Ctrl+C here"):
+                        ready.set()
+
+            reader = threading.Thread(target=read, daemon=True)
+            reader.start()
+            self.assertTrue(ready.wait(15), "".join(lines))
+            proc.send_signal(signal.SIGHUP)
+            proc.wait(timeout=15)
+            reader.join(5)
+            proc.stdout.close()
+            out = "".join(lines)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self.assertEqual(proc.returncode, 0, out)
+        self.assertIn("Stopping", out)
+
     def test_one_program_per_robot(self):
         fly = build_command(self.scripts["fake/fly"], {}, self.u.net.selection)
         first = self.jobs.start(fly)
@@ -291,6 +344,17 @@ class StatusTest(unittest.TestCase):
     def test_parse_report_takes_the_last_json_line(self):
         self.assertEqual(parse_report('hi\n{"ok": true}\n'), {"ok": True})
         self.assertIsNone(parse_report("no json here"))
+
+
+class CameraTest(unittest.TestCase):
+    def test_reads_frames_with_and_without_length(self):
+        import io
+        with_length = (b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\n\r\nAAAA\r\n"
+                       b"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: 2\r\n\r\nBB\r\n")
+        self.assertEqual(list(mjpeg_frames(io.BytesIO(with_length), b"frame")), [b"AAAA", b"BB"])
+        without = b"--x\r\nContent-Type: image/jpeg\r\n\r\nCC\r\n--x\r\nContent-Type: image/jpeg\r\n\r\nDD\r\n--x\r\n"
+        self.assertEqual(list(mjpeg_frames(io.BytesIO(without), b"x")), [b"CC", b"DD"])
+        self.assertEqual(boundary_of('multipart/x-mixed-replace; boundary="abc"'), b"abc")
 
 
 class ServerTest(unittest.TestCase):
@@ -365,6 +429,73 @@ class ServerTest(unittest.TestCase):
         status, body = self.call("GET", f"/api/logs/{logs[0]['name']}")
         self.assertEqual(status, 200)
         self.assertIn("landing now", body["text"])
+
+    def test_camera_is_relayed(self):
+        frames = b"--frame\r\nContent-Type: image/jpeg\r\n\r\nJPEG1\r\n--frame\r\n"
+
+        class Camera(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                self.send_response(200)
+                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                self.end_headers()
+                self.wfile.write(frames)
+
+        cam = ThreadingHTTPServer(("127.0.0.1", 0), Camera)
+        threading.Thread(target=cam.serve_forever, daemon=True).start()
+        try:
+            self.u.net.update("router", pi=f"127.0.0.1:{cam.server_address[1]}")
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+            conn.request("GET", "/api/cameras/dog/stream", headers={"Host": f"127.0.0.1:{self.port}"})
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            self.assertIn("multipart/x-mixed-replace", resp.getheader("Content-Type"))
+            self.assertEqual(resp.read(), part(b"JPEG1"))   # re-sent as the newest frame
+            conn.close()
+        finally:
+            cam.shutdown()
+            cam.server_close()
+        self.assertEqual(self.call("GET", "/api/cameras/cat/stream")[0], 404)
+        self.assertEqual(self.call("GET", "/api/cameras/dog/stream")[0], 502)   # camera gone
+
+    def test_readings_are_relayed(self):
+        class Robot(BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                body = json.dumps({"ok": True, "battery_percent": 64,
+                                   "imu": {"rotation": {"roll": 1.5, "pitch": -2}}}).encode()
+                self.send_response(200 if self.path == "/stats" else 404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        robot = ThreadingHTTPServer(("127.0.0.1", 0), Robot)
+        threading.Thread(target=robot.serve_forever, daemon=True).start()
+        try:
+            self.u.net.update("router", pi=f"127.0.0.1:{robot.server_address[1]}")
+            dog = next(c for c in self.call("GET", "/api/state")[1]["cameras"] if c["robot"] == "dog")
+            self.assertEqual(dog["readings"]["api"], "/api/cameras/dog/readings")
+            self.assertEqual(dog["readings"]["fields"][0]["label"], "Battery")
+            status, data = self.call("GET", "/api/cameras/dog/readings")
+            self.assertEqual(status, 200)
+            self.assertEqual((data["battery_percent"], data["imu"]["rotation"]["pitch"]), (64, -2))
+        finally:
+            robot.shutdown()
+            robot.server_close()
+        self.assertEqual(self.call("GET", "/api/cameras/dog/readings")[0], 502)     # robot gone
+        self.assertEqual(self.call("GET", "/api/cameras/drone/readings")[0], 404)   # none declared
+
+    def test_bad_readings_are_refused(self):
+        bad = manifest(sys.executable)
+        bad["cameras"][1]["readings"]["fields"].append({"label": "Odd", "path": "x", "colour": "red"})
+        (self.u.root / "fake" / "robot-console.json").write_text(json.dumps(bad))
+        catalog = Catalog.load(self.u.root)
+        self.assertTrue(any("unknown keys" in p for p in catalog.problems), catalog.problems)
 
     def test_other_sites_cannot_drive_it(self):
         self.assertEqual(self.call("GET", "/api/state", headers={"Host": "evil.example"})[0], 403)

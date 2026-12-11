@@ -277,6 +277,19 @@ class JobManager:
                 stopped += 1
         return stopped
 
+    def wait_all(self, timeout: float, say=print) -> list:
+        """Wait for running scripts to finish (after Ctrl+C they land / stop the dog and
+        clean up). Keeps reading their output meanwhile, so a script's last prints don't
+        fail on a closed pipe and cut its cleanup short. Returns the ones still running."""
+        deadline = time.monotonic() + timeout
+        waiting = [j for j in self.all() if j.running]
+        if waiting:
+            say("Waiting for " + ", ".join(j.script.title for j in waiting) + " to finish ...")
+        while waiting and time.monotonic() < deadline:
+            time.sleep(0.2)
+            waiting = [j for j in waiting if j.running]
+        return waiting
+
     # -- logs on disk -----------------------------------------------------------------
     def logs(self, limit: int = 200) -> list:
         if not self.log_dir or not self.log_dir.is_dir():

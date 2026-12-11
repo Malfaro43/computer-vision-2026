@@ -7,6 +7,7 @@ scripts it starts inherit that terminal's Local Network permission).
 from __future__ import annotations
 
 import argparse
+import signal
 import sys
 import threading
 import webbrowser
@@ -20,6 +21,7 @@ from .status import StatusMonitor
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PORT = 8777   # not 8080: the dog's server and the drone camera page use that
+SHUTDOWN_WAIT_S = 30.0   # how long closing the console waits for scripts to land / clean up
 
 
 def build(root: Path, interval: float, auto: bool = True) -> Console:
@@ -62,19 +64,46 @@ def main(argv=None) -> int:
     warn = console.environment()["local_network_warning"]
     if warn:
         print("WARNING: " + warn, file=sys.stderr)
+    # Closing the Terminal window (SIGHUP) or SIGTERM must shut down like Ctrl+C: by
+    # default they end the console at once, leaving its scripts running unwatched.
+    for name in ("SIGHUP", "SIGTERM"):
+        if hasattr(signal, name):
+            signal.signal(getattr(signal, name), _interrupt)
     print("Ctrl+C here stops the console and sends Ctrl+C to anything still running.")
-    console.status.start()
-    if not args.no_browser:
-        threading.Timer(0.5, webbrowser.open, [url]).start()
-    try:
+    try:                       # from here on, any stop signal goes through the cleanup
+        console.status.start()
+        if not args.no_browser:
+            threading.Timer(0.5, webbrowser.open, [url]).start()
         server.serve_forever()
     except KeyboardInterrupt:
-        print("\nStopping: Ctrl+C to running scripts ...")
+        _say("\nStopping: Ctrl+C to running scripts ...")
     finally:
+        # Ctrl+C to every script, then stay up until they've finished: a drone script
+        # needs time to land and clean up, and exiting now would close its output pipe
+        # under it. A second Ctrl+C here gives up waiting.
         console.jobs.stop_all()
+        try:
+            left = console.jobs.wait_all(SHUTDOWN_WAIT_S, say=_say)
+        except KeyboardInterrupt:
+            left = [j for j in console.jobs.all() if j.running]
+        for job in left:
+            _say(f"Still running after Ctrl+C: {job.script.title} (pid {job.proc.pid}). "
+                 "Check the robot.")
         console.status.close()
         server.server_close()
     return 0
+
+
+def _interrupt(signum, frame):
+    raise KeyboardInterrupt
+
+
+def _say(text: str) -> None:
+    """Print, but never fail: after the window closes there's nowhere to print to."""
+    try:
+        print(text, flush=True)
+    except (OSError, ValueError):
+        pass
 
 
 if __name__ == "__main__":

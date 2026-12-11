@@ -312,10 +312,12 @@ async function pollOutput() {
   if (!id) return;
   const cache = ui.output[id] || (ui.output[id] = { text: "", offset: 0 });
   let job = null;
+  const from = cache.offset;
   try {
-    const data = await api("GET", `/api/jobs/${id}?offset=${cache.offset}`);
+    const data = await api("GET", `/api/jobs/${id}?offset=${from}`);
     job = data.job;
-    cache.offset = data.offset;
+    if (cache.offset !== from) data.text = "";   // another poll already added this output
+    cache.offset = Math.max(cache.offset, data.offset);
     if (data.text) {
       cache.text += data.text;
       if (id === ui.selected) {
@@ -342,10 +344,11 @@ function renderCameras(cameras, layouts) {
       const img = el("img", { alt: cam.title });
       const off = el("div", { className: "off" });
       const stop = el("button", { type: "button", className: "link-btn", textContent: "Stop" });
-      tile = { img, off, stop, cam: null, failed: false, retry: 0,
+      const readings = el("div", { className: "readings", hidden: true });
+      tile = { img, off, stop, readings, cam: null, failed: false, retry: 0, more: false, data: null,
         node: el("article", { className: "camera" },
           el("div", { className: "camera-head" }, el("h3", { textContent: cam.title }), stop),
-          el("div", { className: "screen" }, img, off)) };
+          el("div", { className: "screen" }, img, off), readings) };
       img.addEventListener("load", () => { tile.failed = false; tile.off.hidden = true; img.style.visibility = ""; });
       img.addEventListener("error", () => { tile.failed = true; drawCameraOff(tile, layouts); });
       stop.addEventListener("click", () => tile.cam.running_job && api("POST", `/api/jobs/${tile.cam.running_job}/stop`).then(refreshState));
@@ -356,16 +359,22 @@ function renderCameras(cameras, layouts) {
       || tile.cam.running_job !== cam.running_job;
     tile.cam = cam;
     tile.stop.hidden = !cam.running_job;
-    const want = visible && cam.layout_ok;
+    // Only load the picture when there is one: the camera's program is running (or it
+    // needs none). Otherwise failed loads kept redrawing the tile, which cancelled a
+    // press-and-hold on its start button before it could finish.
+    const want = visible && cam.layout_ok && (!!cam.running_job || !cam.start);
     if (!want) {
-      tile.img.removeAttribute("src");              // closes the stream while hidden
+      if (tile.img.getAttribute("src")) tile.img.removeAttribute("src");   // closes the stream
+      clearTimeout(tile.slow);
+      tile.failed = false;
       drawCameraOff(tile, layouts);
     } else if (changed || !tile.img.getAttribute("src") || (tile.failed && Date.now() - tile.retry > 5000)) {
       tile.retry = Date.now();
       tile.off.hidden = false;
       tile.img.style.visibility = "hidden";
       tile.off.replaceChildren();
-      tile.img.src = `${cam.url}${cam.url.includes("?") ? "&" : "?"}t=${Date.now()}`;
+      tile.offKey = "";
+      tile.img.src = `${cam.stream}?t=${Date.now()}`;   // relayed by the console
       clearTimeout(tile.slow);
       tile.slow = setTimeout(() => {         // unreachable hosts take long to fail
         if (tile.img.naturalWidth === 0) { tile.failed = true; drawCameraOff(tile, layouts); }
@@ -379,6 +388,11 @@ function drawCameraOff(tile, layouts) {
   const cam = tile.cam;
   tile.off.hidden = false;
   tile.img.style.visibility = "hidden";
+  // Rebuild only when what it shows changes: replacing the button mid-press would
+  // cancel the hold (the state refreshes every few seconds).
+  const key = [cam.layout_ok, cam.layout, cam.running_job, tile.failed, cam.start].join("|");
+  if (tile.offKey === key) return;
+  tile.offKey = key;
   if (!cam.layout_ok) {
     const label = (layouts[cam.layout] || {}).label || cam.layout;
     const b = el("button", { type: "button", textContent: `Switch to ${label}` });
@@ -387,10 +401,11 @@ function drawCameraOff(tile, layouts) {
     return;
   }
   const kids = [];
-  if (cam.running_job) kids.push(el("p", { textContent: "Starting…" }));
+  if (cam.running_job) kids.push(el("p", { textContent: tile.failed ? "No picture" : "Starting…" }));
   if (cam.start && !cam.running_job) {
     const b = el("button", { type: "button", textContent: "Turn on" });
     if (cam.start_moves.length) {                     // e.g. "Hold to start the dog"
+      b.classList.add("go");                          // the hold style: fills while held
       b.textContent = `Hold to ${cam.start_title.charAt(0).toLowerCase()}${cam.start_title.slice(1)}`;
       holdToStart(b, () => startScript(cam.start, {}, true).catch((e) => showBanner(e.message)), cam.start_moves);
       kids.push(b);
@@ -400,6 +415,88 @@ function drawCameraOff(tile, layouts) {
     }
   }
   tile.off.replaceChildren(...kids);
+}
+
+// ---- readings: live sensor values under each camera. Which ones, labels, units and limits
+// all come from the robot's manifest (camera "readings"); nothing robot-specific here. -----
+const READINGS_MS = 1000;
+
+function readingsWanted(tile) {
+  const cam = tile.cam;
+  return ui.tab === "cameras" && cam && cam.readings && cam.layout_ok && (cam.running_job || !cam.start);
+}
+
+async function pollReadings() {
+  for (const tile of Object.values(cameraTiles)) {
+    if (!readingsWanted(tile)) {
+      tile.data = null;
+      tile.readings.hidden = true;
+      continue;
+    }
+    if (tile.polling) continue;
+    tile.polling = true;
+    api("GET", tile.cam.readings.api)
+      .then((data) => { tile.data = data; tile.dataError = ""; })
+      .catch((e) => { tile.dataError = e.message; })
+      .finally(() => { tile.polling = false; drawReadings(tile); });
+  }
+}
+setInterval(pollReadings, READINGS_MS);
+
+const at = (data, path) => path.split(".").reduce((o, k) => (o == null ? undefined : o[k]), data);
+
+function reading(value, f) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return { text: "–", warn: false };
+  const v = value * (f.scale ?? 1);
+  const digits = f.digits ?? (Number.isInteger(v) ? 0 : 1);
+  const warn = (f.low != null && v < f.low) || (f.high != null && v > f.high);
+  return { text: v.toFixed(digits), warn };
+}
+
+function readingRow(label, parts, unit) {
+  const dd = el("dd");
+  parts.forEach(([key, r], i) => {
+    if (i) dd.append(" ");
+    const span = el("span", { className: r.warn ? "warn" : "" });
+    if (key) span.append(el("small", { textContent: `${key} ` }));
+    span.append(r.text);
+    dd.append(span);
+  });
+  if (unit) dd.append(el("small", { textContent: ` ${unit}` }));
+  return [el("dt", { textContent: label }), dd];
+}
+
+function drawReadings(tile) {
+  const box = tile.readings;
+  if (!readingsWanted(tile)) { box.hidden = true; return; }
+  const data = tile.data;
+  const fields = tile.cam.readings.fields;
+  const hasMore = fields.some((f) => f.more);
+  const list = el("dl");
+  for (const f of fields) {
+    if (f.more && !tile.more) continue;
+    const value = data ? at(data, f.path) : undefined;
+    if (f.list) {                         // e.g. joints: one row per item
+      const [nameKey, valueKey] = f.list;
+      for (const item of Array.isArray(value) ? value : []) {
+        list.append(...readingRow(String(item[nameKey]), [["", reading(item[valueKey], f)]], f.unit));
+      }
+    } else if (f.keys) {                  // e.g. x / y / z
+      list.append(...readingRow(f.label, f.keys.map((k) => [k, reading(value && value[k], f)]), f.unit));
+    } else {
+      list.append(...readingRow(f.label, [["", reading(value, f)]], f.unit));
+    }
+  }
+  const kids = [list];
+  const problem = tile.dataError || (data && data.ok === false && data.error) || "";
+  if (problem) kids.unshift(el("p", { className: "readings-note", textContent: problem }));
+  if (hasMore) {
+    const toggle = el("button", { type: "button", className: "link-btn", textContent: tile.more ? "Less" : "More" });
+    toggle.addEventListener("click", () => { tile.more = !tile.more; drawReadings(tile); });
+    kids.push(toggle);
+  }
+  box.replaceChildren(...kids);
+  box.hidden = false;
 }
 
 // ---- logs ------------------------------------------------------------------------------------
